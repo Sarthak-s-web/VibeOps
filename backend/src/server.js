@@ -1,54 +1,33 @@
 import 'dotenv/config';
-import express from 'express';
-import helmet from 'helmet';
-import cors from 'cors';
-import { rateLimit } from 'express-rate-limit';
-import cookieParser from 'cookie-parser';
+import { pathToFileURL } from 'node:url';
+import { createApp } from './app.js';
+import { connectDB } from './config/db.js';
+import { validateStartupConfig } from './config/env.js';
+import { logger } from './utils/logger.js';
 
-import healthRoute from './routes/health.js';
+export async function startServer({
+  validateConfig = validateStartupConfig,
+  connectDatabase = connectDB,
+  buildApp = createApp,
+} = {}) {
+  validateConfig();
+  await connectDatabase();
 
-const app = express();
-const PORT = process.env.PORT || 5000;
+  const app = buildApp();
+  const PORT = process.env.PORT || 5000;
 
-// --- Security middleware (applied before any route) ---
-
-// Sets secure HTTP headers: CSP, HSTS, X-Frame-Options, etc.
-app.use(helmet());
-
-// Only allow requests from our actual frontend, never '*'.
-// In production FRONTEND_URL must be set (e.g. https://vibeops.vercel.app).
-if (!process.env.FRONTEND_URL && process.env.NODE_ENV === 'production') {
-  throw new Error('FRONTEND_URL must be set in production');
+  return new Promise((resolve, reject) => {
+    const server = app.listen(PORT, () => {
+      logger.info(`VibeOps API listening on port ${PORT}`);
+      resolve(server);
+    });
+    server.on('error', reject);
+  });
 }
-app.use(
-  cors({
-    origin: process.env.FRONTEND_URL || 'http://localhost:5173',
-    credentials: true, // needed so the browser sends our httpOnly cookie
-  })
-);
 
-// General rate limit on everything. Specific routes (auth, analyze) will
-// get stricter limits added later, on top of this one.
-const generalLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 300,
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-app.use(generalLimiter);
-
-app.use(express.json({ limit: '100kb' })); // cap body size, avoid giant payloads
-app.use(cookieParser());
-
-// --- Routes ---
-app.use('/health', healthRoute);
-
-// --- Fallback error handler (never leak stack traces to the client) ---
-app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(err.status || 500).json({ error: 'Internal server error' });
-});
-
-app.listen(PORT, () => {
-  console.log(`VibeOps API listening on port ${PORT}`);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startServer().catch((err) => {
+    logger.error({ err }, 'Failed to start VibeOps API');
+    process.exit(1);
+  });
+}
