@@ -7,24 +7,53 @@ import pinoHttp from 'pino-http';
 
 import healthRoute from './routes/health.js';
 import authRoute, { createAuthRouter } from './routes/auth.js';
-import { logger, sanitizeRequestForLog } from './utils/logger.js';
+import { logger, sanitizeRequestForLog, sanitizeResponseForLog } from './utils/logger.js';
 import { notFound, errorHandler } from './middleware/errorHandler.js';
+
+/**
+ * Resolves and normalizes the allowed CORS origin from FRONTEND_URL.
+ * Rejects malformed URLs or non-HTTP(S) protocols; omits paths and trailing slashes.
+ */
+export function resolveCorsOrigin(
+  rawFrontendUrl = process.env.FRONTEND_URL,
+  nodeEnv = process.env.NODE_ENV
+) {
+  if (typeof rawFrontendUrl !== 'string' || rawFrontendUrl.trim().length === 0) {
+    if (nodeEnv === 'production') {
+      throw new Error('FRONTEND_URL must be set in production');
+    }
+    return 'http://localhost:5173';
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawFrontendUrl.trim());
+  } catch {
+    throw new Error('FRONTEND_URL must be a valid URL');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('FRONTEND_URL must use http or https protocol');
+  }
+
+  return parsed.origin;
+}
 
 export function createApp({
   githubOAuth,
   UserModel,
   appLogger = logger,
+  frontendUrl = process.env.FRONTEND_URL,
+  nodeEnv = process.env.NODE_ENV,
 } = {}) {
   const app = express();
 
   app.use(helmet());
 
-  if (!process.env.FRONTEND_URL && process.env.NODE_ENV === 'production') {
-    throw new Error('FRONTEND_URL must be set in production');
-  }
+  const allowedOrigin = resolveCorsOrigin(frontendUrl, nodeEnv);
   app.use(
     cors({
-      origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+      origin: allowedOrigin,
       credentials: true,
     })
   );
@@ -42,7 +71,10 @@ export function createApp({
   app.use(
     pinoHttp({
       logger: appLogger,
-      serializers: { req: sanitizeRequestForLog },
+      serializers: {
+        req: sanitizeRequestForLog,
+        res: sanitizeResponseForLog,
+      },
     })
   );
 

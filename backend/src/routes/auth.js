@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { SignJWT, jwtVerify } from 'jose';
+import mongoose from 'mongoose';
 import { validateHttpUrl, validateJwtSecret } from '../config/env.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { createRequireAuth } from '../middleware/requireAuth.js';
@@ -21,7 +22,7 @@ import {
   OAUTH_STATE_COOKIE_NAME,
 } from '../utils/cookies.js';
 import { encrypt } from '../utils/crypto.js';
-import { JWT_ALGORITHM, signAuthToken } from '../utils/jwt.js';
+import { JWT_ALGORITHM, signAuthToken, verifyAuthToken } from '../utils/jwt.js';
 
 const OAUTH_STATE_PURPOSE = 'github_oauth_state';
 const OAUTH_STATE_EXPIRY = '10m';
@@ -239,7 +240,13 @@ export function createAuthRouter({
         isNonExpiringToken,
       });
 
-      const authToken = await signAuthToken(user._id);
+      const tokenVersion =
+        typeof user.tokenVersion === 'number' &&
+        Number.isSafeInteger(user.tokenVersion) &&
+        user.tokenVersion >= 0
+          ? user.tokenVersion
+          : 0;
+      const authToken = await signAuthToken(user._id, { tokenVersion });
       const redirectUrl = getAllowedFrontendRedirectUrl();
 
       res.cookie(AUTH_COOKIE_NAME, authToken, getAuthCookieOptions());
@@ -247,13 +254,50 @@ export function createAuthRouter({
     })
   );
 
-  router.post('/logout', authLimiter, (_req, res) => {
-    res.clearCookie(AUTH_COOKIE_NAME, getAuthCookieClearOptions());
-    res.status(200).json({
-      success: true,
-      message: 'Logged out',
-    });
-  });
+  router.post(
+    '/logout',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      res.clearCookie(AUTH_COOKIE_NAME, getAuthCookieClearOptions());
+
+      const token = req.cookies?.[AUTH_COOKIE_NAME];
+      if (typeof token === 'string' && token.trim().length > 0) {
+        let verifiedPayload = null;
+        try {
+          const payload = await verifyAuthToken(token);
+          if (mongoose.isValidObjectId(payload.sub)) {
+            verifiedPayload = payload;
+          }
+        } catch {
+          // Invalid or expired JWT: cookie is cleared without mutating user state.
+        }
+
+        if (verifiedPayload) {
+          const versionFilter =
+            verifiedPayload.tokenVersion === 0
+              ? {
+                  $or: [
+                    { tokenVersion: 0 },
+                    { tokenVersion: { $exists: false } },
+                    { tokenVersion: null },
+                  ],
+                }
+              : { tokenVersion: verifiedPayload.tokenVersion };
+
+          await UserModel.findOneAndUpdate(
+            { _id: verifiedPayload.sub, ...versionFilter },
+            { $inc: { tokenVersion: 1 } },
+            { returnDocument: 'after' }
+          );
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        message: 'Logged out',
+      });
+    })
+  );
 
   router.get('/me', requireAuthMiddleware, (req, res) => {
     res.status(200).json({

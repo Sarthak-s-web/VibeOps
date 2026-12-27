@@ -7,6 +7,7 @@ const stripSensitiveFields = (_doc, ret) => {
   delete ret.tokenRefreshLockVersion;
   delete ret.tokenRefreshLockAcquiredAt;
   delete ret.tokenRefreshLockExpiresAt;
+  delete ret.tokenVersion;
   return ret;
 };
 
@@ -67,6 +68,13 @@ const userSchema = new mongoose.Schema(
     isNonExpiringToken: {
       type: Boolean,
       default: false,
+    },
+
+    // Monotonic session token version for server-side JWT revocation
+    tokenVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
 
     // Marks stored GitHub credentials invalid when user reauthorization is required

@@ -208,6 +208,102 @@ async function persistRotatedCredentials(
   throw lastErr;
 }
 
+async function invalidateNonExpiringCredentials(UserModel, userId, user) {
+  const filter = {
+    _id: userId,
+    isNonExpiringToken: true,
+    encryptedAccessToken: user.encryptedAccessToken,
+  };
+
+  if (typeof user.tokenRefreshLockVersion === 'number' && Number.isFinite(user.tokenRefreshLockVersion)) {
+    filter.tokenRefreshLockVersion = user.tokenRefreshLockVersion;
+  } else {
+    filter.$or = [
+      { tokenRefreshLockVersion: 0 },
+      { tokenRefreshLockVersion: { $exists: false } },
+    ];
+  }
+
+  return resolveQuery(
+    UserModel.findOneAndUpdate(
+      filter,
+      {
+        $set: {
+          reauthorizationRequired: true,
+          isNonExpiringToken: false,
+          encryptedAccessToken: null,
+          encryptedRefreshToken: null,
+          accessTokenExpiresAt: null,
+          refreshTokenExpiresAt: null,
+          tokenRefreshLockOwner: null,
+          tokenRefreshLockAcquiredAt: null,
+          tokenRefreshLockExpiresAt: null,
+        },
+      },
+      { returnDocument: 'after' }
+    )
+  );
+}
+
+async function handleNonExpiringCredential({
+  UserModel,
+  userId,
+  user,
+  decryptFn,
+  forceRefresh = false,
+  rejectedAccessToken = null,
+  lockOwner = null,
+  lockVersion = null,
+}) {
+  let plaintext;
+  try {
+    plaintext = decryptFn(user.encryptedAccessToken);
+  } catch (err) {
+    logger.warn(
+      { errMessage: err?.message, userId: String(userId) },
+      'Stored non-expiring GitHub access token could not be decrypted'
+    );
+    if (lockOwner) {
+      await invalidateCredentials(UserModel, userId, lockOwner, lockVersion);
+    } else {
+      await invalidateNonExpiringCredentials(UserModel, userId, user);
+    }
+    throw new ReauthorizationRequiredError('Stored GitHub credentials are invalid; reauthorization required');
+  }
+
+  if (forceRefresh && rejectedAccessToken) {
+    if (plaintext !== rejectedAccessToken) {
+      return { token: plaintext, invalidated: false };
+    }
+
+    const updated = lockOwner
+      ? await invalidateCredentials(UserModel, userId, lockOwner, lockVersion)
+      : await invalidateNonExpiringCredentials(UserModel, userId, user);
+
+    if (!updated) {
+      const latestUser = await readUserWithSecrets(UserModel, userId);
+      if (latestUser && !latestUser.reauthorizationRequired && isNonExpiringCredential(latestUser)) {
+        try {
+          const latestToken = decryptFn(latestUser.encryptedAccessToken);
+          if (latestToken !== rejectedAccessToken) {
+            return { token: latestToken, invalidated: false };
+          }
+        } catch {
+          // Fall through to reauthorization error.
+        }
+      }
+      if (latestUser && !latestUser.reauthorizationRequired && !isNonExpiringCredential(latestUser)) {
+        // User re-authenticated with expiring credentials concurrently.
+        return { token: null, invalidated: false, switchedToExpiring: true };
+      }
+    }
+
+    throw new ReauthorizationRequiredError('GitHub access token was revoked; reauthorization required');
+  }
+
+  return { token: plaintext, invalidated: false };
+}
+
 function isTokenUsable(user, nowMs, refreshBufferMs, rejectedAccessToken, decryptFn) {
   if (needsAccessTokenRefresh(user, nowMs, refreshBufferMs)) {
     return { usable: false };
@@ -262,19 +358,34 @@ export async function getValidGithubAccessToken(
     throw new ReauthorizationRequiredError();
   }
 
+  let activeInitialUser = initialUser;
   const initialNow = nowFn();
-  if (isNonExpiringCredential(initialUser)) {
-    if (forceRefresh && rejectedAccessToken) {
-      // Non-expiring token rejected by GitHub -> requires reauthorization
-      await invalidateCredentials(UserModel, userId);
-      throw new ReauthorizationRequiredError('GitHub access token was revoked; reauthorization required');
+  if (isNonExpiringCredential(activeInitialUser)) {
+    const res = await handleNonExpiringCredential({
+      UserModel,
+      userId,
+      user: activeInitialUser,
+      decryptFn,
+      forceRefresh,
+      rejectedAccessToken,
+    });
+    if (res.token) {
+      return res.token;
     }
-    return decryptFn(initialUser.encryptedAccessToken);
+    if (res.switchedToExpiring) {
+      activeInitialUser = await readUserWithSecrets(UserModel, userId);
+      if (!activeInitialUser) {
+        throw new ApiError(401, 'Not authenticated');
+      }
+      if (activeInitialUser.reauthorizationRequired) {
+        throw new ReauthorizationRequiredError();
+      }
+    }
   }
 
   if (!forceRefresh) {
     const check = isTokenUsable(
-      initialUser,
+      activeInitialUser,
       initialNow,
       refreshBufferMs,
       rejectedAccessToken,
@@ -288,14 +399,14 @@ export async function getValidGithubAccessToken(
         { errMessage: check.decryptError?.message, userId: String(userId) },
         'Stored GitHub access token could not be decrypted'
       );
-      if (isRefreshTokenExpired(initialUser, initialNow)) {
+      if (isRefreshTokenExpired(activeInitialUser, initialNow)) {
         await invalidateCredentials(UserModel, userId);
         throw new ReauthorizationRequiredError();
       }
     }
   } else if (rejectedAccessToken) {
     const check = isTokenUsable(
-      initialUser,
+      activeInitialUser,
       initialNow,
       refreshBufferMs,
       rejectedAccessToken,
@@ -331,12 +442,54 @@ export async function getValidGithubAccessToken(
         }
 
         if (isNonExpiringCredential(lockedUser)) {
-          if (forceRefresh && rejectedAccessToken) {
-            await invalidateCredentials(UserModel, userId, lockOwner, lockVersion);
-            lockReleased = true;
-            throw new ReauthorizationRequiredError('GitHub access token was revoked; reauthorization required');
+          const res = await handleNonExpiringCredential({
+            UserModel,
+            userId,
+            user: lockedUser,
+            decryptFn,
+            forceRefresh,
+            rejectedAccessToken,
+            lockOwner,
+            lockVersion,
+          });
+          if (res.token) {
+            return res.token;
           }
-          return decryptFn(lockedUser.encryptedAccessToken);
+          if (res.switchedToExpiring) {
+            const latestUser = await readUserWithSecrets(UserModel, userId);
+            if (!latestUser) {
+              throw new ApiError(401, 'Not authenticated');
+            }
+            if (latestUser.reauthorizationRequired) {
+              throw new ReauthorizationRequiredError();
+            }
+            if (isNonExpiringCredential(latestUser)) {
+              const latestRes = await handleNonExpiringCredential({
+                UserModel,
+                userId,
+                user: latestUser,
+                decryptFn,
+                forceRefresh,
+                rejectedAccessToken,
+              });
+              if (latestRes.token) {
+                return latestRes.token;
+              }
+            } else {
+              const switchedCheck = isTokenUsable(
+                latestUser,
+                nowFn(),
+                refreshBufferMs,
+                rejectedAccessToken,
+                decryptFn
+              );
+              if (switchedCheck.usable) {
+                return switchedCheck.accessToken;
+              }
+            }
+            // Release stale lock (if still held) and re-acquire on latest lockVersion.
+            continue;
+          }
         }
 
         const currentNow = nowFn();
@@ -484,7 +637,15 @@ export async function getValidGithubAccessToken(
 
       const pollNow = nowFn();
       if (isNonExpiringCredential(latestUser) && !forceRefresh) {
-        return decryptFn(latestUser.encryptedAccessToken);
+        const res = await handleNonExpiringCredential({
+          UserModel,
+          userId,
+          user: latestUser,
+          decryptFn,
+        });
+        if (res.token) {
+          return res.token;
+        }
       }
 
       const pollCheck = isTokenUsable(

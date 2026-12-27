@@ -694,4 +694,258 @@ describe('GitHub Token Manager (Expiring Token Refresh, Rotation, & Distributed 
     assert.equal(alwaysFailCalls, 2);
     assert.equal(refreshCount, 2);
   });
+
+  it('prevents an old 401 from invalidating credentials of a newer OAuth login and deduplicates concurrent 401 refreshes', async () => {
+    const UserModel = createInMemoryUserModel();
+    const fixedNow = 1_700_000_000_000;
+
+    // Case 1: Non-expiring user already re-logged in with a newer token before old 401 arrives
+    const reauthedUser = await UserModel.seedUser({
+      githubId: '110a',
+      username: 'relogged-user',
+      encryptedAccessToken: encrypt('gho_newer_login_token'),
+      encryptedRefreshToken: null,
+      accessTokenExpiresAt: null,
+      refreshTokenExpiresAt: null,
+      isNonExpiringToken: true,
+      tokenRefreshLockVersion: 2,
+    });
+
+    const returnedToken = await getValidGithubAccessToken(reauthedUser._id, {
+      UserModel,
+      forceRefresh: true,
+      rejectedAccessToken: 'gho_old_revoked_token',
+    });
+    assert.equal(returnedToken, 'gho_newer_login_token');
+    assert.equal(UserModel.usersById.get(String(reauthedUser._id)).reauthorizationRequired, false);
+
+    // Case 2: Concurrent OAuth login happens between initial read and fenced invalidation
+    const racingUser = await UserModel.seedUser({
+      githubId: '110b',
+      username: 'racing-relogin',
+      encryptedAccessToken: encrypt('gho_old_revoked'),
+      encryptedRefreshToken: null,
+      accessTokenExpiresAt: null,
+      refreshTokenExpiresAt: null,
+      isNonExpiringToken: true,
+      tokenRefreshLockVersion: 1,
+    });
+
+    const origFindOneAndUpdate = UserModel.findOneAndUpdate.bind(UserModel);
+    UserModel.findOneAndUpdate = (filter, update, options) => {
+      // Simulate a concurrent OAuth callback updating the user before the old 401 invalidation lands
+      const doc = UserModel.usersById.get(String(racingUser._id));
+      doc.encryptedAccessToken = encrypt('gho_brand_new_login');
+      doc.tokenRefreshLockVersion = 2;
+      return origFindOneAndUpdate(filter, update, options);
+    };
+
+    const preserved = await getValidGithubAccessToken(racingUser._id, {
+      UserModel,
+      forceRefresh: true,
+      rejectedAccessToken: 'gho_old_revoked',
+    });
+    assert.equal(preserved, 'gho_brand_new_login');
+    assert.equal(UserModel.usersById.get(String(racingUser._id)).reauthorizationRequired, false);
+
+    // Case 3: Two concurrent 401 responses on an expiring token trigger only ONE refresh
+    UserModel.findOneAndUpdate = origFindOneAndUpdate;
+    const expiringUser = await UserModel.seedUser({
+      githubId: '110c',
+      username: 'concurrent-401-user',
+      encryptedAccessToken: encrypt('ghu_shared_bad_token'),
+      encryptedRefreshToken: encrypt('ghr_valid'),
+      accessTokenExpiresAt: new Date(fixedNow + 3600 * 1000),
+      refreshTokenExpiresAt: new Date(fixedNow + 86400 * 1000),
+    });
+
+    let concurrentRefreshCount = 0;
+    const concurrentGithubOAuth = {
+      async refreshAccessToken() {
+        concurrentRefreshCount += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return {
+          accessToken: 'ghu_deduped_fresh',
+          refreshToken: 'ghr_deduped_fresh',
+          tokenType: 'bearer',
+          scope: 'read:user',
+          expiresIn: 28800,
+          refreshTokenExpiresIn: 15811200,
+          accessTokenExpiresAt: new Date(fixedNow + 28800 * 1000),
+          refreshTokenExpiresAt: new Date(fixedNow + 15811200 * 1000),
+        };
+      },
+    };
+
+    const [t1, t2] = await Promise.all([
+      withValidGithubToken(
+        expiringUser._id,
+        async (tok) => {
+          if (tok === 'ghu_shared_bad_token') {
+            const err = new ApiError(401, 'Unauthorized');
+            err.isGithubUnauthorized = true;
+            throw err;
+          }
+          return tok;
+        },
+        { UserModel, githubOAuth: concurrentGithubOAuth, nowFn: () => fixedNow, pollIntervalMs: 10 }
+      ),
+      withValidGithubToken(
+        expiringUser._id,
+        async (tok) => {
+          if (tok === 'ghu_shared_bad_token') {
+            const err = new ApiError(401, 'Unauthorized');
+            err.isGithubUnauthorized = true;
+            throw err;
+          }
+          return tok;
+        },
+        { UserModel, githubOAuth: concurrentGithubOAuth, nowFn: () => fixedNow, pollIntervalMs: 10 }
+      ),
+    ]);
+
+    assert.equal(concurrentRefreshCount, 1);
+    assert.equal(t1, 'ghu_deduped_fresh');
+    assert.equal(t2, 'ghu_deduped_fresh');
+
+    // Case 4 (REV-002): Inside lock on non-expiring user, concurrent OAuth login switches to expiring tokens
+    const switchingUser = await UserModel.seedUser({
+      githubId: '110d',
+      username: 'non-expiring-to-expiring-user',
+      encryptedAccessToken: encrypt('gho_old_non_expiring'),
+      encryptedRefreshToken: null,
+      accessTokenExpiresAt: null,
+      refreshTokenExpiresAt: null,
+      isNonExpiringToken: true,
+      tokenRefreshLockVersion: 1,
+    });
+
+    const origFindByIdSwitch = UserModel.findById.bind(UserModel);
+    const origUpdateSwitch = UserModel.findOneAndUpdate.bind(UserModel);
+    let readStep = 0;
+    let lockAcquiredInTest = false;
+
+    // First read sees expiring/stale state -> enters lock -> lock acquires non-expiring state
+    // -> concurrent login switches DB record to valid expiring credentials before invalidation lands.
+    UserModel.findById = (id) => {
+      readStep += 1;
+      if (readStep === 1) {
+        return {
+          select: async () => ({
+            ...UserModel.usersById.get(String(switchingUser._id)),
+            isNonExpiringToken: false,
+            encryptedRefreshToken: encrypt('ghr_trigger_lock'),
+            accessTokenExpiresAt: new Date(fixedNow - 1000),
+            refreshTokenExpiresAt: new Date(fixedNow + 86400 * 1000),
+          }),
+        };
+      }
+      return origFindByIdSwitch(id);
+    };
+
+    UserModel.findOneAndUpdate = (filter, update, options) => {
+      if (!lockAcquiredInTest && filter?.$or) {
+        lockAcquiredInTest = true;
+        return origUpdateSwitch(filter, update, options);
+      }
+      if (update?.$set?.reauthorizationRequired === true) {
+        // Concurrent OAuth login switches user from non-expiring to expiring tokens before invalidation executes
+        const doc = UserModel.usersById.get(String(switchingUser._id));
+        doc.isNonExpiringToken = false;
+        doc.encryptedAccessToken = encrypt('ghu_switched_expiring_access');
+        doc.encryptedRefreshToken = encrypt('ghr_switched_expiring_refresh');
+        doc.accessTokenExpiresAt = new Date(fixedNow + 28800 * 1000);
+        doc.refreshTokenExpiresAt = new Date(fixedNow + 15811200 * 1000);
+        doc.tokenRefreshLockOwner = null;
+        doc.tokenRefreshLockVersion = 99;
+      }
+      return origUpdateSwitch(filter, update, options);
+    };
+
+    try {
+      const switchedToken = await getValidGithubAccessToken(switchingUser._id, {
+        UserModel,
+        nowFn: () => fixedNow,
+        forceRefresh: true,
+        rejectedAccessToken: 'gho_old_non_expiring',
+        githubOAuth: {
+          async refreshAccessToken() {
+            throw new Error('Should not refresh valid switched expiring token');
+          },
+        },
+      });
+
+      assert.equal(switchedToken, 'ghu_switched_expiring_access');
+      const finalSwitched = UserModel.usersById.get(String(switchingUser._id));
+      assert.equal(finalSwitched.reauthorizationRequired, false);
+      assert.equal(finalSwitched.isNonExpiringToken, false);
+    } finally {
+      UserModel.findById = origFindByIdSwitch;
+      UserModel.findOneAndUpdate = origUpdateSwitch;
+    }
+  });
+
+  it('handles corrupted ciphertext in non-expiring and polling/refresh paths with ReauthorizationRequiredError', async () => {
+    const UserModel = createInMemoryUserModel();
+    const fixedNow = 1_700_000_000_000;
+
+    // Corrupted non-expiring ciphertext -> clean ReauthorizationRequiredError (401), never 500
+    const corruptNonExpiring = await UserModel.seedUser({
+      githubId: '111a',
+      username: 'corrupt-legacy',
+      encryptedAccessToken: 'not-valid-aes-gcm-payload',
+      encryptedRefreshToken: null,
+      accessTokenExpiresAt: null,
+      refreshTokenExpiresAt: null,
+      isNonExpiringToken: true,
+    });
+
+    await assert.rejects(
+      () => getValidGithubAccessToken(corruptNonExpiring._id, { UserModel }),
+      (err) => err instanceof ReauthorizationRequiredError && err.statusCode === 401
+    );
+    assert.equal(
+      UserModel.usersById.get(String(corruptNonExpiring._id)).reauthorizationRequired,
+      true
+    );
+
+    // Corrupted ciphertext seen during polling after lock finishes -> clean ReauthorizationRequiredError
+    const corruptPolling = await UserModel.seedUser({
+      githubId: '111b',
+      username: 'corrupt-polling',
+      encryptedAccessToken: encrypt('ghu_expired'),
+      encryptedRefreshToken: 'corrupt-refresh-payload',
+      accessTokenExpiresAt: new Date(fixedNow - 1000),
+      refreshTokenExpiresAt: new Date(fixedNow + 86400 * 1000),
+      tokenRefreshLockOwner: 'other-worker',
+      tokenRefreshLockExpiresAt: new Date(fixedNow + 1000),
+    });
+
+    let pollCount = 0;
+    const origFindById = UserModel.findById.bind(UserModel);
+    UserModel.findById = (id) => {
+      pollCount += 1;
+      if (pollCount === 2) {
+        // Simulate other-worker writing a corrupted non-expiring payload or clearing lock
+        const doc = UserModel.usersById.get(String(corruptPolling._id));
+        doc.tokenRefreshLockOwner = null;
+        doc.tokenRefreshLockExpiresAt = null;
+      }
+      return origFindById(id);
+    };
+
+    await assert.rejects(
+      () =>
+        getValidGithubAccessToken(corruptPolling._id, {
+          UserModel,
+          nowFn: () => fixedNow,
+          pollIntervalMs: 5,
+        }),
+      (err) => err instanceof ReauthorizationRequiredError && err.statusCode === 401
+    );
+    assert.equal(
+      UserModel.usersById.get(String(corruptPolling._id)).reauthorizationRequired,
+      true
+    );
+  });
 });

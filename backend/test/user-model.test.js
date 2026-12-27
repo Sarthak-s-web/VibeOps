@@ -18,11 +18,13 @@ describe('User Model & Concurrency Safety', () => {
 
     assert.equal(validUser.avatarUrl, null);
     assert.equal(validUser.email, null);
+    assert.equal(validUser.tokenVersion, 0);
     assert.equal(validUser.reauthorizationRequired, false);
 
     const json = validUser.toJSON();
     assert.equal('encryptedAccessToken' in json, false);
     assert.equal('encryptedRefreshToken' in json, false);
+    assert.equal('tokenVersion' in json, false);
     assert.equal('tokenRefreshLockOwner' in json, false);
     assert.equal('tokenRefreshLockVersion' in json, false);
     assert.equal('tokenRefreshLockAcquiredAt' in json, false);

@@ -76,8 +76,31 @@ describe('Crypto, JWT, and Startup Configuration Validation', () => {
       const token = await signAuthToken('507f1f77bcf86cd799439011');
       const payload = await verifyAuthToken(token);
       assert.equal(payload.sub, '507f1f77bcf86cd799439011');
-      assert.deepEqual(Object.keys(payload).sort(), ['exp', 'iat', 'sub']);
+      assert.equal(payload.tokenVersion, 0);
+      assert.deepEqual(Object.keys(payload).sort(), ['exp', 'iat', 'sub', 'tokenVersion']);
       assert.equal(payload.exp - payload.iat, 7 * 24 * 60 * 60);
+    });
+
+    it('rejects JWTs with missing or invalid tokenVersion claims', async () => {
+      const secret = validateJwtSecret(process.env.JWT_SECRET);
+
+      const legacyMissingVersion = await new SignJWT({})
+        .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+        .setSubject('507f1f77bcf86cd799439011')
+        .setIssuedAt()
+        .setExpirationTime('1h')
+        .sign(secret);
+      await assert.rejects(() => verifyAuthToken(legacyMissingVersion), /tokenVersion/);
+
+      for (const badVersion of [-1, 1.5, '0', null]) {
+        const badToken = await new SignJWT({ tokenVersion: badVersion })
+          .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+          .setSubject('507f1f77bcf86cd799439011')
+          .setIssuedAt()
+          .setExpirationTime('1h')
+          .sign(secret);
+        await assert.rejects(() => verifyAuthToken(badToken), /tokenVersion/);
+      }
     });
 
     it('rejects missing or too-short JWT_SECRET', () => {

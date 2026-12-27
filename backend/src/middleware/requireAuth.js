@@ -7,7 +7,7 @@ import { asyncHandler } from './asyncHandler.js';
 
 /**
  * Authenticates requests via the HttpOnly JWT cookie.
- * Rejects missing, tampered, expired, or orphaned tokens with 401.
+ * Rejects missing, tampered, expired, legacy/missing-version, revoked, or orphaned tokens with 401.
  */
 export function createRequireAuth({ UserModel = User } = {}) {
   return asyncHandler(async (req, _res, next) => {
@@ -30,10 +30,21 @@ export function createRequireAuth({ UserModel = User } = {}) {
     const query = UserModel.findById(payload.sub);
     const user =
       typeof query?.select === 'function'
-        ? await query.select('_id githubId username avatarUrl email')
+        ? await query.select('_id githubId username avatarUrl email tokenVersion')
         : await query;
 
     if (!user) {
+      throw new ApiError(401, 'Not authenticated');
+    }
+
+    const currentTokenVersion =
+      typeof user.tokenVersion === 'number' &&
+      Number.isSafeInteger(user.tokenVersion) &&
+      user.tokenVersion >= 0
+        ? user.tokenVersion
+        : 0;
+
+    if (payload.tokenVersion !== currentTokenVersion) {
       throw new ApiError(401, 'Not authenticated');
     }
 
