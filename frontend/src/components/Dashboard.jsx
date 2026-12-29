@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { BackendStatusBadge } from './BackendStatusBadge.jsx';
 import {
   AnalysisIcon,
+  CheckCircleIcon,
   ChevronRightIcon,
   CloseIcon,
   FlaskIcon,
@@ -20,6 +21,7 @@ import {
   SunIcon,
   VibeOpsLogo,
 } from './Icons.jsx';
+import { RepositoriesView } from './RepositoriesView.jsx';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', Icon: HomeIcon },
@@ -61,16 +63,10 @@ const ACTION_CARDS = [
 ];
 
 const PLACEHOLDER_VIEWS = {
-  repositories: {
-    title: 'Repositories',
-    description:
-      'GitHub repository listing and sync will be implemented in the next phase. Your GitHub OAuth session is connected and ready.',
-    Icon: RepoIcon,
-  },
   analysis: {
     title: 'Analysis',
     description:
-      'Automated architecture, dependency, security, and production-readiness analysis will appear here once repository sync is enabled.',
+      'Automated architecture, dependency, security, and production-readiness analysis will be introduced in the next phase.',
     Icon: AnalysisIcon,
   },
   settings: {
@@ -117,6 +113,13 @@ function UserAvatar({ avatarUrl, username, size = 40 }) {
 export function Dashboard({
   user,
   healthState,
+  reposState,
+  selectedRepo,
+  onSelectRepo,
+  onClearSelectedRepo,
+  onRefreshRepos,
+  onLoadMoreRepos,
+  onReconnectGithub,
   onLogout,
   isLoggingOut,
   logoutError,
@@ -130,6 +133,21 @@ export function Dashboard({
   }
 
   const placeholderSection = PLACEHOLDER_VIEWS[activeNav];
+  const repoCountValue =
+    reposState.status === 'loading'
+      ? '...'
+      : reposState.status === 'loaded'
+        ? `${reposState.repositories.length}${reposState.pagination?.hasNextPage ? '+' : ''}`
+        : '—';
+
+  const repoCountNote =
+    reposState.status === 'loading'
+      ? 'Fetching public repositories...'
+      : reposState.status === 'error'
+        ? reposState.errorCode === 'GITHUB_REAUTH_REQUIRED'
+          ? 'GitHub reconnection required'
+          : 'Unable to fetch public repositories'
+        : 'Public repositories fetched (private unavailable)';
 
   return (
     <div className="dashboard-shell">
@@ -250,7 +268,8 @@ export function Dashboard({
                     Welcome back, {user.username}!
                   </h1>
                   <p className="welcome-subtitle">
-                    Connect your repositories to start analyzing them with VibeOps.
+                    Browse and select your public repositories to prepare for VibeOps
+                    engineering analysis.
                   </p>
                 </div>
 
@@ -280,17 +299,44 @@ export function Dashboard({
                       <RepoIcon size={26} />
                     </div>
                     <div className="summary-info">
-                      <span className="summary-label">Total Repositories</span>
-                      <span className="summary-value summary-value--placeholder">
-                        —
-                      </span>
-                      <span className="summary-placeholder-note">
-                        Repository sync coming soon
-                      </span>
+                      <span className="summary-label">Public Repositories</span>
+                      <span className="summary-value">{repoCountValue}</span>
+                      <span className="summary-placeholder-note">{repoCountNote}</span>
                     </div>
                   </div>
                 </div>
               </section>
+
+              {selectedRepo && (
+                <section className="selected-repo-banner" aria-label="Selected repository">
+                  <div className="selected-repo-info">
+                    <span className="selected-check-icon">
+                      <CheckCircleIcon size={18} />
+                    </span>
+                    <div>
+                      <div className="selected-repo-label">
+                        Active Repository Selected for Future Analysis
+                      </div>
+                      <div className="selected-repo-name">
+                        {selectedRepo.fullName}
+                        <span className="selected-repo-meta">
+                          {' '}
+                          · {selectedRepo.defaultBranch}
+                          {selectedRepo.language ? ` · ${selectedRepo.language}` : ''} · Public
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => handleSelectNav('repositories')}
+                  >
+                    Change Repository
+                  </button>
+                </section>
+              )}
 
               <section className="actions-section" aria-labelledby="actions-heading">
                 <h2 id="actions-heading" className="section-heading">
@@ -329,11 +375,14 @@ export function Dashboard({
                   </div>
                   <div>
                     <h2 id="onboarding-heading" className="onboarding-title">
-                      Ready to analyze your first repository?
+                      {selectedRepo
+                        ? `Selected: ${selectedRepo.fullName}`
+                        : 'Ready to select your first repository?'}
                     </h2>
                     <p className="onboarding-subtitle">
-                      Connect a repository from your GitHub account and let VibeOps do the
-                      rest.
+                      {selectedRepo
+                        ? 'Your repository is staged in the workspace for upcoming analysis phases.'
+                        : 'Browse your accessible public GitHub repositories and choose one to inspect.'}
                     </p>
                   </div>
                 </div>
@@ -348,6 +397,16 @@ export function Dashboard({
                 </button>
               </section>
             </>
+          ) : activeNav === 'repositories' ? (
+            <RepositoriesView
+              reposState={reposState}
+              selectedRepo={selectedRepo}
+              onSelectRepo={onSelectRepo}
+              onClearSelectedRepo={onClearSelectedRepo}
+              onRefreshRepos={onRefreshRepos}
+              onLoadMoreRepos={onLoadMoreRepos}
+              onReconnectGithub={onReconnectGithub}
+            />
           ) : (
             <section className="placeholder-panel" aria-labelledby="placeholder-heading">
               <div className="placeholder-panel-icon" aria-hidden="true">

@@ -7,6 +7,7 @@ import pinoHttp from 'pino-http';
 
 import healthRoute from './routes/health.js';
 import authRoute, { createAuthRouter } from './routes/auth.js';
+import reposRoute, { createReposRouter } from './routes/repos.js';
 import { logger, sanitizeRequestForLog, sanitizeResponseForLog } from './utils/logger.js';
 import { notFound, errorHandler } from './middleware/errorHandler.js';
 
@@ -41,6 +42,7 @@ export function resolveCorsOrigin(
 
 export function createApp({
   githubOAuth,
+  githubRepos,
   UserModel,
   appLogger = logger,
   frontendUrl = process.env.FRONTEND_URL,
@@ -85,6 +87,12 @@ export function createApp({
     githubOAuth || UserModel
       ? createAuthRouter({ githubOAuth, UserModel })
       : authRoute
+  );
+  app.use(
+    '/repos',
+    githubRepos || githubOAuth || UserModel
+      ? createReposRouter({ githubRepos, githubOAuth, UserModel })
+      : reposRoute
   );
 
   // --- 404 + error handling (must be LAST, in this order) ---

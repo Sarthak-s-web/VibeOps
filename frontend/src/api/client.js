@@ -5,6 +5,18 @@ export function getGithubAuthUrl() {
   return `${API_BASE_URL}/auth/github`;
 }
 
+async function readErrorMessage(response, fallbackMessage) {
+  try {
+    const payload = await response.json();
+    if (typeof payload?.error === 'string' && payload.error.trim().length > 0) {
+      return payload.error.trim();
+    }
+  } catch {
+    // Fall back to default message.
+  }
+  return fallbackMessage;
+}
+
 export async function fetchHealth(signal) {
   const response = await fetch(`${API_BASE_URL}/health`, {
     method: 'GET',
@@ -31,15 +43,10 @@ export async function fetchCurrentUser(signal) {
   }
 
   if (!response.ok) {
-    let errorMessage = `Authentication check failed (${response.status})`;
-    try {
-      const payload = await response.json();
-      if (typeof payload?.error === 'string' && payload.error.trim().length > 0) {
-        errorMessage = payload.error;
-      }
-    } catch {
-      // Fall back to status-based error message.
-    }
+    const errorMessage = await readErrorMessage(
+      response,
+      `Authentication check failed (${response.status})`
+    );
     throw new Error(errorMessage);
   }
 
@@ -54,6 +61,52 @@ export async function fetchCurrentUser(signal) {
   };
 }
 
+export async function fetchRepositories({
+  page = 1,
+  perPage = 12,
+  visibility = 'public',
+  sort = 'updated',
+  signal,
+} = {}) {
+  const url = new URL(`${API_BASE_URL}/repos`);
+  url.searchParams.set('page', String(page));
+  url.searchParams.set('perPage', String(perPage));
+  url.searchParams.set('visibility', visibility);
+  url.searchParams.set('sort', sort);
+
+  const response = await fetch(url.toString(), {
+    method: 'GET',
+    credentials: 'include',
+    signal,
+  });
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to load repositories (${response.status})`
+    );
+    const err = new Error(message);
+    err.status = response.status;
+
+    if (response.status === 401) {
+      err.code =
+        message === 'Not authenticated'
+          ? 'SESSION_EXPIRED'
+          : 'GITHUB_REAUTH_REQUIRED';
+    } else if (response.status === 429) {
+      err.code = 'RATE_LIMITED';
+    } else if (response.status === 403) {
+      err.code = 'FORBIDDEN';
+    } else {
+      err.code = 'FETCH_FAILED';
+    }
+
+    throw err;
+  }
+
+  return response.json();
+}
+
 export async function logoutUser() {
   const response = await fetch(`${API_BASE_URL}/auth/logout`, {
     method: 'POST',
@@ -61,15 +114,10 @@ export async function logoutUser() {
   });
 
   if (!response.ok) {
-    let errorMessage = `Logout failed (${response.status})`;
-    try {
-      const payload = await response.json();
-      if (typeof payload?.error === 'string' && payload.error.trim().length > 0) {
-        errorMessage = payload.error;
-      }
-    } catch {
-      // Fall back to status-based error message.
-    }
+    const errorMessage = await readErrorMessage(
+      response,
+      `Logout failed (${response.status})`
+    );
     throw new Error(errorMessage);
   }
 
