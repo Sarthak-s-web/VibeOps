@@ -17,6 +17,29 @@ async function readErrorMessage(response, fallbackMessage) {
   return fallbackMessage;
 }
 
+async function buildApiError(response, fallbackMessage, defaultCode = 'FETCH_FAILED') {
+  const message = await readErrorMessage(response, fallbackMessage);
+  const err = new Error(message);
+  err.status = response.status;
+
+  if (response.status === 401) {
+    err.code =
+      message === 'Not authenticated'
+        ? 'SESSION_EXPIRED'
+        : 'GITHUB_REAUTH_REQUIRED';
+  } else if (response.status === 429) {
+    err.code = 'RATE_LIMITED';
+  } else if (response.status === 403) {
+    err.code = 'FORBIDDEN';
+  } else if (response.status === 504) {
+    err.code = 'TIMEOUT';
+  } else {
+    err.code = defaultCode;
+  }
+
+  return err;
+}
+
 export async function fetchHealth(signal) {
   const response = await fetch(`${API_BASE_URL}/health`, {
     method: 'GET',
@@ -81,27 +104,40 @@ export async function fetchRepositories({
   });
 
   if (!response.ok) {
-    const message = await readErrorMessage(
+    throw await buildApiError(
       response,
-      `Failed to load repositories (${response.status})`
+      `Failed to load repositories (${response.status})`,
+      'FETCH_FAILED'
     );
-    const err = new Error(message);
-    err.status = response.status;
+  }
 
-    if (response.status === 401) {
-      err.code =
-        message === 'Not authenticated'
-          ? 'SESSION_EXPIRED'
-          : 'GITHUB_REAUTH_REQUIRED';
-    } else if (response.status === 429) {
-      err.code = 'RATE_LIMITED';
-    } else if (response.status === 403) {
-      err.code = 'FORBIDDEN';
-    } else {
-      err.code = 'FETCH_FAILED';
-    }
+  return response.json();
+}
 
-    throw err;
+export async function prepareRepositorySnapshot(
+  { owner, repo, repoId },
+  { signal } = {}
+) {
+  const response = await fetch(`${API_BASE_URL}/repos/snapshot`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      owner,
+      repo,
+      repoId,
+    }),
+    signal,
+  });
+
+  if (!response.ok) {
+    throw await buildApiError(
+      response,
+      `Failed to prepare repository snapshot (${response.status})`,
+      'SNAPSHOT_FAILED'
+    );
   }
 
   return response.json();

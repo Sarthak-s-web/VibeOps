@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AnalysisSnapshotView } from './AnalysisSnapshotView.jsx';
 import { BackendStatusBadge } from './BackendStatusBadge.jsx';
 import {
   AnalysisIcon,
@@ -63,12 +64,6 @@ const ACTION_CARDS = [
 ];
 
 const PLACEHOLDER_VIEWS = {
-  analysis: {
-    title: 'Analysis',
-    description:
-      'Automated architecture, dependency, security, and production-readiness analysis will be introduced in the next phase.',
-    Icon: AnalysisIcon,
-  },
   settings: {
     title: 'Settings',
     description:
@@ -115,8 +110,10 @@ export function Dashboard({
   healthState,
   reposState,
   selectedRepo,
+  snapshotState,
   onSelectRepo,
   onClearSelectedRepo,
+  onPrepareSnapshot,
   onRefreshRepos,
   onLoadMoreRepos,
   onReconnectGithub,
@@ -130,6 +127,13 @@ export function Dashboard({
   function handleSelectNav(navId) {
     setActiveNav(navId);
     setMobileMenuOpen(false);
+  }
+
+  function handleOpenAnalysisSnapshot(targetRepo = selectedRepo) {
+    handleSelectNav('analysis');
+    if (targetRepo && snapshotState?.status !== 'loading') {
+      onPrepareSnapshot(targetRepo);
+    }
   }
 
   const placeholderSection = PLACEHOLDER_VIEWS[activeNav];
@@ -328,13 +332,22 @@ export function Dashboard({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => handleSelectNav('repositories')}
-                  >
-                    Change Repository
-                  </button>
+                  <div className="selected-repo-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => handleSelectNav('repositories')}
+                    >
+                      Change Repository
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary btn-primary--onboarding"
+                      onClick={() => handleOpenAnalysisSnapshot(selectedRepo)}
+                    >
+                      Prepare Snapshot
+                    </button>
+                  </div>
                 </section>
               )}
 
@@ -390,9 +403,15 @@ export function Dashboard({
                 <button
                   type="button"
                   className="btn-primary btn-primary--onboarding"
-                  onClick={() => handleSelectNav('repositories')}
+                  onClick={() =>
+                    selectedRepo
+                      ? handleOpenAnalysisSnapshot(selectedRepo)
+                      : handleSelectNav('repositories')
+                  }
                 >
-                  <span>Go to Repositories</span>
+                  <span>
+                    {selectedRepo ? 'Prepare Analysis Snapshot' : 'Go to Repositories'}
+                  </span>
                   <span aria-hidden="true">→</span>
                 </button>
               </section>
@@ -403,8 +422,17 @@ export function Dashboard({
               selectedRepo={selectedRepo}
               onSelectRepo={onSelectRepo}
               onClearSelectedRepo={onClearSelectedRepo}
+              onPrepareSelectedSnapshot={handleOpenAnalysisSnapshot}
               onRefreshRepos={onRefreshRepos}
               onLoadMoreRepos={onLoadMoreRepos}
+              onReconnectGithub={onReconnectGithub}
+            />
+          ) : activeNav === 'analysis' ? (
+            <AnalysisSnapshotView
+              selectedRepo={selectedRepo}
+              snapshotState={snapshotState}
+              onPrepareSnapshot={onPrepareSnapshot}
+              onGoToRepositories={() => handleSelectNav('repositories')}
               onReconnectGithub={onReconnectGithub}
             />
           ) : (

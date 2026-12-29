@@ -40,6 +40,7 @@ export function RepositoriesView({
   selectedRepo,
   onSelectRepo,
   onClearSelectedRepo,
+  onPrepareSelectedSnapshot,
   onRefreshRepos,
   onLoadMoreRepos,
   onReconnectGithub,
@@ -145,13 +146,25 @@ export function RepositoriesView({
               </div>
             </div>
 
-            <button
-              type="button"
-              className="btn-inline-clear"
-              onClick={onClearSelectedRepo}
-            >
-              Clear Selection
-            </button>
+            <div className="selected-repo-actions">
+              <button
+                type="button"
+                className="btn-inline-clear"
+                onClick={onClearSelectedRepo}
+              >
+                Clear Selection
+              </button>
+              {onPrepareSelectedSnapshot && (
+                <button
+                  type="button"
+                  className="btn-primary btn-primary--onboarding"
+                  onClick={() => onPrepareSelectedSnapshot(selectedRepo)}
+                >
+                  <span>Prepare Snapshot</span>
+                  <span aria-hidden="true">→</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -43,6 +43,7 @@ export function resolveCorsOrigin(
 export function createApp({
   githubOAuth,
   githubRepos,
+  githubSnapshot,
   UserModel,
   appLogger = logger,
   frontendUrl = process.env.FRONTEND_URL,
@@ -90,8 +91,8 @@ export function createApp({
   );
   app.use(
     '/repos',
-    githubRepos || githubOAuth || UserModel
-      ? createReposRouter({ githubRepos, githubOAuth, UserModel })
+    githubRepos || githubSnapshot || githubOAuth || UserModel
+      ? createReposRouter({ githubRepos, githubSnapshot, githubOAuth, UserModel })
       : reposRoute
   );
 

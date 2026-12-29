@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   fetchCurrentUser,
   fetchHealth,
   fetchRepositories,
   getGithubAuthUrl,
   logoutUser,
+  prepareRepositorySnapshot,
 } from './api/client.js';
 import { Dashboard } from './components/Dashboard.jsx';
 import { VibeOpsLogo } from './components/Icons.jsx';
@@ -21,6 +22,13 @@ const INITIAL_REPOS_STATE = {
   loadMoreError: null,
 };
 
+const INITIAL_SNAPSHOT_STATE = {
+  status: 'idle',
+  snapshot: null,
+  error: null,
+  errorCode: null,
+};
+
 function App() {
   const [authStatus, setAuthStatus] = useState('loading');
   const [user, setUser] = useState(null);
@@ -32,6 +40,24 @@ function App() {
 
   const [reposState, setReposState] = useState(INITIAL_REPOS_STATE);
   const [selectedRepo, setSelectedRepo] = useState(null);
+  const [snapshotState, setSnapshotState] = useState(INITIAL_SNAPSHOT_STATE);
+  const snapshotAbortRef = useRef(null);
+
+  const resetSnapshotState = useCallback(() => {
+    if (snapshotAbortRef.current) {
+      snapshotAbortRef.current.abort();
+      snapshotAbortRef.current = null;
+    }
+    setSnapshotState(INITIAL_SNAPSHOT_STATE);
+  }, []);
+
+  const clearAuthenticatedWorkspace = useCallback(() => {
+    setUser(null);
+    setAuthStatus('unauthenticated');
+    setReposState(INITIAL_REPOS_STATE);
+    setSelectedRepo(null);
+    resetSnapshotState();
+  }, [resetSnapshotState]);
 
   const loadInitialRepositories = useCallback(async (signal) => {
     setReposState((prev) => ({
@@ -63,10 +89,7 @@ function App() {
     } catch (err) {
       if (err.name === 'AbortError') return;
       if (err.code === 'SESSION_EXPIRED') {
-        setUser(null);
-        setAuthStatus('unauthenticated');
-        setReposState(INITIAL_REPOS_STATE);
-        setSelectedRepo(null);
+        clearAuthenticatedWorkspace();
         return;
       }
 
@@ -80,7 +103,7 @@ function App() {
         loadMoreError: null,
       });
     }
-  }, []);
+  }, [clearAuthenticatedWorkspace]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -103,10 +126,7 @@ function App() {
           setAuthStatus('authenticated');
           loadInitialRepositories(controller.signal);
         } else {
-          setUser(null);
-          setAuthStatus('unauthenticated');
-          setReposState(INITIAL_REPOS_STATE);
-          setSelectedRepo(null);
+          clearAuthenticatedWorkspace();
         }
         setAuthError(null);
       } catch (err) {
@@ -114,14 +134,23 @@ function App() {
         setUser(null);
         setAuthError(err.message);
         setAuthStatus('error');
+        setReposState(INITIAL_REPOS_STATE);
+        setSelectedRepo(null);
+        resetSnapshotState();
       }
     }
 
     checkHealth();
     checkAuth();
 
-    return () => controller.abort();
-  }, [loadInitialRepositories]);
+    return () => {
+      controller.abort();
+      if (snapshotAbortRef.current) {
+        snapshotAbortRef.current.abort();
+        snapshotAbortRef.current = null;
+      }
+    };
+  }, [clearAuthenticatedWorkspace, loadInitialRepositories, resetSnapshotState]);
 
   async function handleRetryAuth() {
     setAuthStatus('loading');
@@ -148,15 +177,15 @@ function App() {
         setAuthStatus('authenticated');
         loadInitialRepositories();
       } else {
-        setUser(null);
-        setAuthStatus('unauthenticated');
-        setReposState(INITIAL_REPOS_STATE);
-        setSelectedRepo(null);
+        clearAuthenticatedWorkspace();
       }
     } else {
       setUser(null);
       setAuthError(authResult.reason?.message || 'Authentication check failed');
       setAuthStatus('error');
+      setReposState(INITIAL_REPOS_STATE);
+      setSelectedRepo(null);
+      resetSnapshotState();
     }
   }
 
@@ -194,10 +223,7 @@ function App() {
       });
     } catch (err) {
       if (err.code === 'SESSION_EXPIRED') {
-        setUser(null);
-        setAuthStatus('unauthenticated');
-        setReposState(INITIAL_REPOS_STATE);
-        setSelectedRepo(null);
+        clearAuthenticatedWorkspace();
         return;
       }
 
@@ -221,6 +247,90 @@ function App() {
     }
   }
 
+  function handleSelectRepo(repo) {
+    if (!repo || selectedRepo?.id !== repo.id) {
+      resetSnapshotState();
+    }
+    setSelectedRepo(repo);
+  }
+
+  function handleClearSelectedRepo() {
+    resetSnapshotState();
+    setSelectedRepo(null);
+  }
+
+  async function handlePrepareSnapshot(targetRepo = selectedRepo) {
+    if (!targetRepo || typeof targetRepo.fullName !== 'string') {
+      return;
+    }
+
+    const parts = targetRepo.fullName.split('/');
+    if (parts.length !== 2) {
+      setSnapshotState({
+        status: 'error',
+        snapshot: null,
+        error: 'Invalid selected repository identifier.',
+        errorCode: 'INVALID_REPO',
+      });
+      return;
+    }
+
+    if (snapshotAbortRef.current) {
+      snapshotAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    snapshotAbortRef.current = controller;
+
+    setSnapshotState({
+      status: 'loading',
+      snapshot: null,
+      error: null,
+      errorCode: null,
+    });
+
+    try {
+      const data = await prepareRepositorySnapshot(
+        {
+          owner: parts[0],
+          repo: parts[1],
+          repoId: targetRepo.id,
+        },
+        { signal: controller.signal }
+      );
+
+      if (snapshotAbortRef.current !== controller) {
+        return;
+      }
+
+      setSnapshotState({
+        status: 'loaded',
+        snapshot: data.snapshot || null,
+        error: null,
+        errorCode: null,
+      });
+    } catch (err) {
+      if (err.name === 'AbortError' || snapshotAbortRef.current !== controller) {
+        return;
+      }
+
+      if (err.code === 'SESSION_EXPIRED') {
+        clearAuthenticatedWorkspace();
+        return;
+      }
+
+      setSnapshotState({
+        status: 'error',
+        snapshot: null,
+        error: err.message || 'Failed to prepare repository snapshot.',
+        errorCode: err.code || 'SNAPSHOT_FAILED',
+      });
+    } finally {
+      if (snapshotAbortRef.current === controller) {
+        snapshotAbortRef.current = null;
+      }
+    }
+  }
+
   function handleConnectGithub() {
     setIsRedirecting(true);
     window.location.assign(getGithubAuthUrl());
@@ -231,11 +341,8 @@ function App() {
     setLogoutError(null);
     try {
       await logoutUser();
-      setUser(null);
-      setAuthStatus('unauthenticated');
       setAuthError(null);
-      setReposState(INITIAL_REPOS_STATE);
-      setSelectedRepo(null);
+      clearAuthenticatedWorkspace();
     } catch (err) {
       setLogoutError(err.message || 'Logout failed. Please try again.');
     } finally {
@@ -264,8 +371,10 @@ function App() {
         healthState={healthState}
         reposState={reposState}
         selectedRepo={selectedRepo}
-        onSelectRepo={setSelectedRepo}
-        onClearSelectedRepo={() => setSelectedRepo(null)}
+        snapshotState={snapshotState}
+        onSelectRepo={handleSelectRepo}
+        onClearSelectedRepo={handleClearSelectedRepo}
+        onPrepareSnapshot={handlePrepareSnapshot}
         onRefreshRepos={() => loadInitialRepositories()}
         onLoadMoreRepos={handleLoadMoreRepos}
         onReconnectGithub={handleConnectGithub}

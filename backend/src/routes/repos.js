@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { createRequireAuth } from '../middleware/requireAuth.js';
 import { User } from '../models/User.js';
@@ -9,6 +10,11 @@ import {
   MAX_REPOS_PAGE,
   MAX_REPOS_PER_PAGE,
 } from '../services/githubRepos.js';
+import {
+  defaultGithubSnapshot,
+  parseAndValidateRepoTarget,
+  toPublicSnapshotSummary,
+} from '../services/githubSnapshot.js';
 import { withValidGithubToken } from '../services/githubTokenManager.js';
 import { ApiError } from '../utils/ApiError.js';
 
@@ -38,11 +44,27 @@ function parsePositiveIntParam(name, rawValue, defaultValue, maxValue) {
  */
 export function createReposRouter({
   githubRepos = defaultGithubRepos,
+  githubSnapshot = defaultGithubSnapshot,
   githubOAuth = defaultGithubOAuth,
   UserModel = User,
+  snapshotRateLimitMax = 20,
 } = {}) {
   const router = Router();
   const requireAuthMiddleware = createRequireAuth({ UserModel });
+
+  // Note: express-rate-limit uses an in-memory store by default (per backend instance).
+  const snapshotLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: snapshotRateLimitMax,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({
+        success: false,
+        error: 'Too many snapshot preparation requests, please try again later.',
+      });
+    },
+  });
 
   router.get(
     '/',
@@ -101,6 +123,42 @@ export function createReposRouter({
           visibility: 'public',
           privateAccessAvailable: false,
         },
+      });
+    })
+  );
+
+  router.post(
+    '/snapshot',
+    snapshotLimiter,
+    requireAuthMiddleware,
+    asyncHandler(async (req, res) => {
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        throw new ApiError(400, 'Invalid snapshot request body');
+      }
+
+      const target = parseAndValidateRepoTarget({
+        owner: req.body.owner,
+        repo: req.body.repo,
+        fullName: req.body.fullName,
+        repoId: req.body.repoId,
+      });
+
+      const snapshot = await withValidGithubToken(
+        req.user._id,
+        (accessToken) =>
+          githubSnapshot.prepareRepositorySnapshot(accessToken, target, {
+            authenticatedGithubId: req.user.githubId,
+          }),
+        { UserModel, githubOAuth }
+      );
+
+      const summary =
+        typeof githubSnapshot.toPublicSnapshotSummary === 'function'
+          ? githubSnapshot.toPublicSnapshotSummary(snapshot)
+          : toPublicSnapshotSummary(snapshot);
+
+      res.status(200).json({
+        snapshot: summary,
       });
     })
   );
